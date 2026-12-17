@@ -1,0 +1,27 @@
+[model]
+# OpenAI-compatible chat-completions API (including OpenRouter, LiteLLM and Ollama /v1)
+name = "openai/gpt-oss-120b"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "LLM_API_KEY"
+timeout_seconds = 120
+# Optional: use different models at the same endpoint.
+# planning_model = "..."
+# knowledge_model = "..."
+
+[knowledge.vector]
+# An existing Chroma PersistentClient directory, relative to this config.
+database = "chroma"
+collection = "knowledge"
+provider = "ollama"
+model = "embeddinggemma"
+base_url = "http://localhost:11434"
+# For authenticated embedding services (e.g. OpenAI-compatible /v1):
+# api_key_env = "EMBEDDING_API_KEY"
+search_limit = 5
+timeout_seconds = 60
+
+[agent]
+# Shared by planning and main; planning reserves one call for main if possible.
+max_additional_knowledge_calls = 5
+# Additional searches within each Knowledge phase (initial search is automatic).
+max_knowledge_searches = 4
