@@ -14,7 +14,9 @@ flowchart TD
     K -->|automatic initial search + optional knowledge_search| C[(ChromaDB)]
     C -->|ranked original chunks| K
     K -->|validated selection and coverage| P
-    P -->|plan + selected source chunks| M[Main Agent]
+    P -->|write_plan| S[(Harness InMemoryPlanStore)]
+    S <-->|native plan tools| M[Main Agent]
+    P -->|selected source chunks| M
     M -->|optional request_additional_knowledge| K2[New Knowledge Agent run]
     K2 -->|initial + optional follow-up searches| C
     C -->|ranked chunks| K2
@@ -27,6 +29,8 @@ flowchart TD
   questions of the Knowledge Agent. It neither executes the task nor provides
   the final answer. Like current cli-agent adaptive planning, no broad
   automatic retrieval of the entire user request is required beforehand.
+  The planner writes its steps using the native Harness `write_plan` tool. All
+  initial steps must be pending; the planning phase must not perform execution.
 - **Knowledge:** each invocation starts with an automatic vector search of
   the focused question. Only this agent sees the function tool
   `knowledge_search(query)`, which can refine the retrieval. It sees complete
@@ -35,22 +39,38 @@ flowchart TD
   Python resolves those tokens to the actual original chunks, never to an
   LLM-written summary.
 - **Main:** receives the question, optional plan and the planner's validated
-  source chunks. The sole function tool
+  source chunks. The custom function tool
   `request_additional_knowledge(question)` delegates to the same Knowledge Agent
-  with a **fresh** search state. It is not a direct Chroma lookup.
+  with a **fresh** search state. It is not a direct Chroma lookup. If planning is
+  enabled, main also gets the six native Harness plan-management tools. It can
+  update the checklist as it works and adapt the plan to newly retrieved facts.
   The main agent writes the final answer.
+- **Plan handoff:** one fresh native `InMemoryPlanStore` per user question is
+  resolved by `Planning(store_resolver=...)` in both runs. Harness automatically
+  exposes the existing plan to main; the planner's full message history is not
+  forwarded and the plan is not duplicated in the application-generated
+  knowledge handoff. No custom plan schema, store or CRUD tools are used.
+  The store is discarded after the turn; no disk persistence is needed.
+  See [Planning](https://pydantic.dev/docs/ai/harness/planning/).
 - **Limits:** planning and main share a per-question reentry budget (default
   five, reserving one for main when possible). Duplicate normalized questions
   do not consume additional retrieval budget. Planning also respects
-  `max_planning_tool_calls`. Each Knowledge run does one
+  `max_planning_tool_calls`, including native `write_plan` calls and attempted
+  duplicate reentry calls (duplicates still do not consume the shared Knowledge
+  budget). When the planning tool budget runs out, tools are removed; the
+  capability hook also rejects further writes inside a tool-call batch.
+  The initial plan is bounded to 16 pending steps of at most 320 characters.
+  Each Knowledge run does one
   initial search and at most four further searches by default. Function tools
   disappear when their budget runs out; the Python code also checks each call.
-  Pydantic AI limits model requests per run. Knowledge candidate context is
+  Pydantic AI limits model requests per run; the main phase has a separate
+  request allowance (shared reentry limit + 50 when planning is enabled, + 5 otherwise)
+  to accommodate native progress updates. Knowledge candidate context is
   bounded to 90,000 serialized characters, with full chunks only (no truncation).
 - **Pydantic AI:** three `Agent` instances, typed output models, dependency
   injection with `RunContext`, `@agent.tool`, dynamic tool preparation,
-  `@agent.output_validator` and nested `Agent.run` calls. There is no custom LLM
-  tool-call loop. Chroma and explicit query embeddings are ordinary Python
+  `@agent.output_validator`, native Harness `Planning` and nested `Agent.run`
+  calls. There is no custom LLM tool-call loop. Chroma and explicit query embeddings are ordinary Python
   integrations. See the [Pydantic AI agent delegation docs](https://ai.pydantic.dev/multi-agent-applications/).
 
 ## Setup
@@ -123,7 +143,8 @@ to a different directory, make the database path absolute or adjust it.
   With `false`, the original user request starts a Knowledge phase before main,
   without consuming the additional Knowledge call budget, as in cli-agent.
   Both call limits accept zero; zero reentry calls still allows the initial
-  Knowledge phase with planning disabled.
+  Knowledge phase with planning disabled. Disabling planning also removes every
+  Harness plan tool from main.
 - `model.context_length` is accepted but not enforced; configure the context
   window on the model server. Pydantic AI still enforces the experiment's model
   request limits. Other cli-agent-only options (e.g. `agent.system_prompt`,
@@ -175,6 +196,12 @@ final answer goes to stdout; `--json` produces machine-readable plan, answer
 and knowledge runs with selected original chunks, open questions, coverage,
 statuses, and search counts. Useful for comparing with cli-agent outputs.
 
+The JSON plan schema changed with the Harness migration: `initial_plan` is the
+snapshot at the end of preparation and `plan` is the final snapshot after main.
+Each is a list of native Harness `PlanItem` objects (step ID, content, status,
+etc.), or null if no plan exists. Previously `plan` held a custom goal/steps
+object without execution status. Update any consumer of that old JSON schema.
+
 Whether the planner/main actually call Knowledge, and what they ask, is decided
 by the LLM. A question with all relevant knowledge already available to main
 might not trigger main-phase reentry; this is expected.
@@ -202,17 +229,25 @@ selection retries, simple tasks without retrieval, failed retrieval,
 real temporary Chroma, copied cli-agent TOML sections, without-planning initial
 retrieval, optional versus required knowledge, separate experiment settings,
 and the actual Pydantic AI chat request paths and both embedding request
-formats (mocked HTTP).
+formats (mocked HTTP). Native Harness planning tests additionally cover shared
+plan-store handoff to main, status updates, per-turn isolation, initial pending
+step validation, and budget enforcement including batched tool calls.
 
-Tested with Python 3.12, pydantic-ai-slim 1.107.12 and ChromaDB 1.5.9.
-The external chat/embedding endpoints must be tested separately.
+Tested with Python 3.12, pydantic-ai-slim 2.82.0, pydantic-ai-harness 0.82.0
+and ChromaDB 1.5.9. Harness requires the matching 2.x core, so reinstall
+`requirements.txt` if you already used the 1.x version of the experiment.
+The automatic Pydantic AI version check and startup banner are disabled by
+default for this experiment. The external chat/embedding endpoints must be
+tested separately.
 
 ## Deliberate differences / limitations
 
 - One question per invocation, no chat session/history, UI, MCP, A2A,
   filesystem, shell, skills, evidence-state API, approvals or admin policy.
-- Planning output and knowledge selection are native Pydantic structured outputs;
-  no cli-agent evidence objects, exact schema, or production tracing.
+- Plan management comes from Pydantic AI Harness, with a different plan schema
+  and tool names from cli-agent. Knowledge selection uses native Pydantic
+  structured outputs. There are no cli-agent evidence objects or production tracing.
+  The Harness is still version 0.x; both it and the matching core are pinned.
 - Only a local persistent Chroma collection and explicit external embedding
   endpoints are supported. Data passed to the configured model endpoint includes
   the question and retrieved source content. Only use endpoints you trust.

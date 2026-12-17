@@ -1,8 +1,7 @@
 import asyncio
 import json
-from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 from pydantic_ai import Agent
 from pydantic_ai.models.ollama import OllamaModel
@@ -133,14 +132,14 @@ def test_model_config_real_pydantic_ai_http_request(provider, base_url, expected
         assert request.headers["X-Project"] == "project"
         assert request.headers["Authorization"] == "Bearer dummy-key"
         assert json.loads(request.content)["model"] == "test-model"
-        return httpx.Response(200, json={
+        return httpx2.Response(200, json={
             "id": "test", "object": "chat.completion", "created": 1, "model": "test-model",
             "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Answer"}}],
             "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
         })
 
     async def scenario():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(mock)) as http:
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(mock)) as http:
             model = build_chat_model(cfg, cfg.model, http)
             assert isinstance(model, OllamaModel) == (provider == "ollama")
             assert (await Agent(model).run("Question")).output == "Answer"

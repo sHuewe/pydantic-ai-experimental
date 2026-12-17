@@ -1,3 +1,5 @@
-pydantic-ai-slim[openai]==1.107.12
+pydantic-ai-slim[openai]==2.82.0
+pydantic-ai-harness==0.82.0
 chromadb==1.5.9
 httpx>=0.28,<1
+httpx2>=2.7,<3

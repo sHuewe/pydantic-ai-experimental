@@ -26,6 +26,7 @@ required = true
 
 [agent]
 planning_enabled = true
+# Shared across native write_plan and knowledge delegation calls during preparation.
 max_planning_tool_calls = 10
 max_additional_knowledge_calls = 5
 

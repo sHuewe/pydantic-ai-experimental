@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 
 import httpx
+import httpx2
 from pydantic_ai.models.ollama import OllamaModel
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.ollama import OllamaProvider
@@ -17,7 +18,7 @@ from config import Config, ModelConfig, api_key, load_config
 from vector_store import ChromaStore, Embedder
 
 
-def build_chat_model(config: ModelConfig, name: str, http: httpx.AsyncClient):
+def build_chat_model(config: ModelConfig, name: str, http: httpx2.AsyncClient):
     """Use Pydantic AI's provider for the corresponding cli-agent model section."""
     provider_type = OllamaProvider if config.provider == "ollama" else OpenAIProvider
     model_type = OllamaModel if config.provider == "ollama" else OpenAIChatModel
@@ -30,7 +31,7 @@ def build_chat_model(config: ModelConfig, name: str, http: httpx.AsyncClient):
 
 async def run(config: Config, question: str) -> TurnResult:
     model = config.model
-    async with httpx.AsyncClient(timeout=model.timeout) as chat_http, httpx.AsyncClient() as embedding_http:
+    async with httpx2.AsyncClient(timeout=model.timeout) as chat_http, httpx.AsyncClient() as embedding_http:
         vector = config.knowledge.vector
         try:
             store = ChromaStore(vector, Embedder(vector, embedding_http))
