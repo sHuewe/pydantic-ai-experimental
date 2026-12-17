@@ -79,7 +79,7 @@ class KnowledgeResult(BaseModel):
 
 
 class KnowledgeTrace(BaseModel):
-    phase: Literal["planning", "main"]
+    phase: Literal["initial", "planning", "main"]
     result: KnowledgeResult
     searches: int
 
@@ -146,26 +146,36 @@ class TurnState:
     calls: int = 0
     seen: set[str] = field(default_factory=set)
     trace: list[KnowledgeTrace] = field(default_factory=list)
+    knowledge_available: bool = True
 
 
 @dataclass
 class PhaseState:
     turn: TurnState
     phase: Literal["planning", "main"]
+    max_planning_tool_calls: int = 10
+    tool_calls: int = 0
 
     @property
     def remaining(self) -> int:
+        if not self.turn.knowledge_available:
+            return 0
         # Planning and main share a budget. Keep one call for execution when possible.
         limit = self.turn.max_calls
         if self.phase == "planning" and limit > 1:
             limit -= 1
-        return max(0, limit - self.turn.calls)
+        remaining = max(0, limit - self.turn.calls)
+        if self.phase == "planning":
+            remaining = min(remaining, max(0, self.max_planning_tool_calls - self.tool_calls))
+        return remaining
 
 
 class PlanningRagAgent:
-    def __init__(self, main_model: Model, store: SearchStore, config: AgentConfig,
-                 planning_model: Model | None = None, knowledge_model: Model | None = None):
+    def __init__(self, main_model: Model, store: SearchStore | None, config: AgentConfig,
+                 planning_model: Model | None = None, knowledge_model: Model | None = None,
+                 *, knowledge_required: bool = True):
         self.store, self.config = store, config
+        self.knowledge_required = knowledge_required
         self.knowledge = Agent(knowledge_model or main_model, name="knowledge",
                                deps_type=SearchState, output_type=Selection,
                                instructions=KNOWLEDGE, retries=2)
@@ -218,13 +228,19 @@ class PlanningRagAgent:
         key = normalized(question)
         if not key:
             raise ModelRetry("Knowledge question must not be blank.")
-        if phase.remaining == 0:
+        if self.store is None or phase.remaining == 0:
             return KnowledgeResult(question=question, status="limit_reached")
+        phase.tool_calls += 1
         if key in turn.seen:
             return KnowledgeResult(question=question, status="duplicate")
         turn.calls += 1
         turn.seen.add(key)
-        log.info("knowledge phase started by %s (%d/%d calls)", phase.phase, turn.calls, turn.max_calls)
+        return await self._collect_knowledge(turn, phase.phase, question)
+
+    async def _collect_knowledge(self, turn: TurnState, origin: Literal["initial", "planning", "main"],
+                                 question: str) -> KnowledgeResult:
+        assert self.store is not None
+        log.info("knowledge phase started by %s (%d/%d reentry calls)", origin, turn.calls, turn.max_calls)
         search = SearchState(self.store, 1 + self.config.max_knowledge_searches)
         try:
             initial = await search.search(question)
@@ -240,26 +256,39 @@ class PlanningRagAgent:
                                      open_questions=selection.open_questions)
         except Exception as exc:
             # An error is not proof of missing knowledge. Log type only (no secrets / text).
-            log.warning("knowledge phase failed (%s); returning error status", type(exc).__name__)
+            if self.knowledge_required:
+                raise
+            log.warning("optional knowledge phase failed (%s); disabling knowledge for this turn", type(exc).__name__)
+            turn.knowledge_available = False
             result = KnowledgeResult(question=question, status="error")
-        turn.trace.append(KnowledgeTrace(phase=phase.phase, result=result, searches=search.searches))
+        turn.trace.append(KnowledgeTrace(phase=origin, result=result, searches=search.searches))
         log.info("knowledge phase finished: %s (%d selected)", result.status, len(result.chunks))
         return result
 
     async def run_turn(self, question: str) -> TurnResult:
         if not question.strip():
             raise ValueError("Question must not be empty")
-        turn = TurnState(self.config.max_additional_knowledge_calls)
-        log.info("planning phase started")
-        planning = await self.planner.run(
-            question, deps=PhaseState(turn, "planning"),
-            usage_limits=UsageLimits(request_limit=turn.max_calls + 5),
-        )
-        plan = planning.output.plan
+        turn = TurnState(self.config.max_additional_knowledge_calls,
+                         knowledge_available=self.store is not None)
+        plan = None
+        if self.config.planning_enabled:
+            log.info("planning phase started")
+            planning = await self.planner.run(
+                question, deps=PhaseState(turn, "planning", self.config.max_planning_tool_calls),
+                usage_limits=UsageLimits(request_limit=self.config.max_planning_tool_calls + 5),
+            )
+            plan = planning.output.plan
+        else:
+            log.info("planning phase disabled")
+            # Like cli-agent without adaptive planning: run the initial Knowledge
+            # phase on the original user request, independent of the reentry budget.
+            if turn.knowledge_available:
+                await self._collect_knowledge(turn, "initial", question)
         # Preserve verified original chunks, not a planner-generated summary.
         # Main receives advisory coverage as well, including explicit retrieval errors.
         handoff = {
             "plan": plan.model_dump() if plan else None,
+            "knowledge_available": turn.knowledge_available,
             "knowledge": [item.result.model_dump(mode="json") for item in turn.trace],
         }
         log.info("main phase started")

@@ -1,27 +1,38 @@
+# These three sections use the same keys as cli-agent; copy them from your config.
 [model]
-# OpenAI-compatible chat-completions API (including OpenRouter, LiteLLM and Ollama /v1)
-name = "openai/gpt-oss-120b"
+provider = "openai"
+model = "openai/gpt-oss-120b"
 base_url = "https://openrouter.ai/api/v1"
 api_key_env = "LLM_API_KEY"
-timeout_seconds = 120
-# Optional: use different models at the same endpoint.
-# planning_model = "..."
-# knowledge_model = "..."
+timeout = 120
+# For Ollama:
+# provider = "ollama"
+# model = "qwen3.5:9b"
+# base_url = "http://localhost:11434"
+# Omit api_key_env on an unauthenticated service.
+# context_length = 24576  # accepted, but configured on the server in this experiment
 
 [knowledge.vector]
+backend = "chroma"
 # An existing Chroma PersistentClient directory, relative to this config.
 database = "chroma"
 collection = "knowledge"
 provider = "ollama"
 model = "embeddinggemma"
 base_url = "http://localhost:11434"
-# For authenticated embedding services (e.g. OpenAI-compatible /v1):
 # api_key_env = "EMBEDDING_API_KEY"
 search_limit = 5
-timeout_seconds = 60
+required = true
 
 [agent]
-# Shared by planning and main; planning reserves one call for main if possible.
+planning_enabled = true
+max_planning_tool_calls = 10
 max_additional_knowledge_calls = 5
-# Additional searches within each Knowledge phase (initial search is automatic).
+
+# Optional experiment-specific options: do not copy this section into cli-agent.
+[experiment]
+# Different models at the same endpoint:
+# planning_model = "..."
+# knowledge_model = "..."
 max_knowledge_searches = 4
+embedding_timeout = 90

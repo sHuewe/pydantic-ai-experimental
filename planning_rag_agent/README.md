@@ -41,7 +41,8 @@ flowchart TD
   The main agent writes the final answer.
 - **Limits:** planning and main share a per-question reentry budget (default
   five, reserving one for main when possible). Duplicate normalized questions
-  do not consume additional retrieval budget. Each Knowledge run does one
+  do not consume additional retrieval budget. Planning also respects
+  `max_planning_tool_calls`. Each Knowledge run does one
   initial search and at most four further searches by default. Function tools
   disappear when their budget runs out; the Python code also checks each call.
   Pydantic AI limits model requests per run. Knowledge candidate context is
@@ -83,24 +84,60 @@ Install and adjust `config.toml`:
 python -m pip install -r requirements.txt
 ```
 
-- `[model]`: name, OpenAI-compatible chat-completions base URL (including
-  OpenRouter, LiteLLM, Ollama with `/v1`), and the environment variable holding
-  the API key. Delete the `api_key_env` setting for a local unauthenticated
-  endpoint. The model must support function calling and structured tool outputs.
-  Optionally choose different models for planning and knowledge at the same endpoint.
-  `LLM_MODEL` and `LLM_BASE_URL` override the chat model and URL if set.
-- `[knowledge.vector]`: configure an **existing** Chroma PersistentClient
-  database directory and collection (not an SQLite file), plus the identical
-  embedding provider/model/base URL used for indexing. Paths are relative to the
-  configuration file. Use `provider = "ollama"` with the Ollama server root
-  (no `/v1`), or `provider = "openai"` with an embeddings-compatible API base
-  URL (typically ending in `/v1`). The query embedding is supplied explicitly to
-  Chroma; no implicit embedding model download. If present, the collection
-  metadata fields `cli_agent_embedding_provider`, `cli_agent_embedding_model`,
-  `cli_agent_embedding_endpoint` must match the configured values. See
-  [cli-agent's Chroma configuration](https://github.com/sHuewe/cli-agent/blob/main/docs/knowledge-vector.md).
-  The collection must include stored chunk documents, not just embeddings.
+### Copy configuration from cli-agent
+
+The `[model]`, `[knowledge.vector]` (Chroma backend) and `[agent]` sections
+use the same TOML spelling as cli-agent; you can paste the relevant sections
+unchanged. See [config.example.toml](config.example.toml). Relative database
+paths still resolve relative to the configuration file: if you copy the file
+to a different directory, make the database path absolute or adjust it.
+
+| Section | Supported settings |
+| --- | --- |
+| `[model]` | `provider`, `model`, `base_url`, `api_key_env`, `timeout`, `headers` |
+| `[knowledge.vector]` | `backend = "chroma"`, `database`, `collection`, `provider`, `model`, `base_url`, `api_key_env`, `search_limit`, `required` |
+| `[agent]` | `planning_enabled`, `max_planning_tool_calls`, `max_additional_knowledge_calls` |
+
+- Chat: use `provider = "openai"` for OpenRouter, LiteLLM and other OpenAI-compatible
+  endpoints. For `provider = "ollama"` use the same server root as cli-agent;
+  Pydantic AI's Ollama model uses the OpenAI-compatible API, so the experiment
+  appends `/v1` to the URL if necessary. This differs from cli-agent's native
+  Ollama chat API. Delete `api_key_env` for an unauthenticated endpoint.
+  Static Authorization headers are rejected. The model must support function
+  calling and structured tool outputs. `LLM_MODEL` and `LLM_BASE_URL` override
+  the chat model and URL if set.
+- Embeddings: use the same embedding provider, model and base URL as the existing
+  collection. For Ollama use the server root without `/v1`; for OpenAI-compatible
+  embeddings use the API base URL (typically ending in `/v1`). Query embeddings
+  are supplied explicitly to Chroma, without an implicit model download.
+  If present, the collection metadata fields `cli_agent_embedding_provider`,
+  `cli_agent_embedding_model`, `cli_agent_embedding_endpoint` must match.
   A matching vector dimension alone does not establish embedding compatibility.
+  Chroma is the only supported backend; an explicit SQLite/OKF configuration
+  is rejected instead of silently querying a different backend.
+- `required = true` aborts when opening or querying the Knowledge backend fails;
+  with `false`, the experiment continues without Knowledge if it is unavailable
+  at startup or a retrieval run fails. A runtime failure is reported as an error,
+  not as missing evidence.
+- `planning_enabled = true` (the experiment's default) performs adaptive planning.
+  With `false`, the original user request starts a Knowledge phase before main,
+  without consuming the additional Knowledge call budget, as in cli-agent.
+  Both call limits accept zero; zero reentry calls still allows the initial
+  Knowledge phase with planning disabled.
+- `model.context_length` is accepted but not enforced; configure the context
+  window on the model server. Pydantic AI still enforces the experiment's model
+  request limits. Other cli-agent-only options (e.g. `agent.system_prompt`,
+  `timezone`, `evidence_enabled`, `evidence_validation_enabled`, `sub_runs_enabled`,
+  `mcp_tool_timeout`) are not implemented and produce a warning if present.
+  Unrelated top-level sections (e.g. MCP, skills, UI) are ignored. No admin policy
+  is imported; this is intentionally a small independent experiment.
+
+Experiment-specific settings are isolated in the optional `[experiment]` table:
+`planning_model`, `knowledge_model` (same endpoint as the main model),
+`max_knowledge_searches`, and `embedding_timeout`.
+Do not copy this table back into cli-agent. The earlier experimental spellings
+`model.name`, `model.timeout_seconds`, and inline experiment-specific settings
+are still accepted for existing configurations.
 
 ### Use an existing collection
 
@@ -162,7 +199,10 @@ python -m pytest -q
 Tests cover planning-to-main original chunk handoff, main-phase delegation,
 shared call budget, additional semantic searches, duplicate questions, model
 selection retries, simple tasks without retrieval, failed retrieval,
-real temporary Chroma and both embedding request formats (mocked HTTP).
+real temporary Chroma, copied cli-agent TOML sections, without-planning initial
+retrieval, optional versus required knowledge, separate experiment settings,
+and the actual Pydantic AI chat request paths and both embedding request
+formats (mocked HTTP).
 
 Tested with Python 3.12, pydantic-ai-slim 1.107.12 and ChromaDB 1.5.9.
 The external chat/embedding endpoints must be tested separately.
@@ -176,7 +216,8 @@ The external chat/embedding endpoints must be tested separately.
 - Only a local persistent Chroma collection and explicit external embedding
   endpoints are supported. Data passed to the configured model endpoint includes
   the question and retrieved source content. Only use endpoints you trust.
-- Retrieval failures yield an explicit error status (rather than a false
-  "not found"); there is no production retry/failover policy.
+- Retrieval failures abort when Knowledge is required and otherwise disable it
+  with an explicit error status (rather than a false "not found"); there is no
+  production retry/failover policy.
 - Candidate selection and coverage still depend on the LLM, and final citation
   text is not validated. Source selection IDs are validated by Python.

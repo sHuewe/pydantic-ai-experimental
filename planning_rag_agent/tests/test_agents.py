@@ -127,7 +127,95 @@ def test_failed_retrieval_is_error_not_not_found():
             raise RuntimeError("unavailable")
 
     model = FunctionModel(lambda messages, info: reply(info, selected_tokens=[], coverage="unknown", open_questions=[]))
-    agent = PlanningRagAgent(model, BrokenStore(), AgentConfig())
+    agent = PlanningRagAgent(model, BrokenStore(), AgentConfig(), knowledge_required=False)
     result = asyncio.run(agent._request_knowledge(PhaseState(TurnState(5), "main"), "auth"))
     assert result.status == "error"
     assert not result.chunks
+
+
+def test_planning_disabled_retrieves_initial_knowledge_without_using_reentry_budget():
+    store = FakeStore()
+
+    def disabled_planner(messages, info):
+        raise AssertionError("Planning must not run when disabled")
+
+    def knowledge(messages, info):
+        return reply(info, selected_tokens=["K1"], coverage="complete", open_questions=[])
+
+    main_calls = []
+
+    def main(messages, info):
+        main_calls.append(messages)
+        assert "Original auth text" in str(messages)
+        if len(main_calls) == 1:
+            assert [t.name for t in info.function_tools] == ["request_additional_knowledge"]
+            return call("request_additional_knowledge", question="backup policy")
+        assert "Original backup text" in str(return_values(messages))
+        assert not info.function_tools
+        return ModelResponse(parts=[TextPart("Answer")])
+
+    agent = PlanningRagAgent(FunctionModel(main), store,
+                             AgentConfig(planning_enabled=False, max_additional_knowledge_calls=1),
+                             planning_model=FunctionModel(disabled_planner),
+                             knowledge_model=FunctionModel(knowledge))
+    result = asyncio.run(agent.run_turn("How do I configure authentication?"))
+    assert [t.phase for t in result.knowledge] == ["initial", "main"]
+    assert store.queries == ["How do I configure authentication?", "backup policy"]
+    assert result.plan is None
+
+
+def test_planning_tool_limit_preserves_main_budget():
+    store = FakeStore()
+
+    def planner(messages, info):
+        assert not info.function_tools
+        return reply(info, plan=None)
+
+    def main(messages, info):
+        assert [t.name for t in info.function_tools] == ["request_additional_knowledge"]
+        return ModelResponse(parts=[TextPart("Answer")])
+
+    agent = PlanningRagAgent(FunctionModel(main), store, AgentConfig(max_planning_tool_calls=0),
+                             planning_model=FunctionModel(planner))
+    asyncio.run(agent.run_turn("Question"))
+    assert not store.queries
+
+
+def test_zero_reentry_budget_disables_tools_but_not_initial_retrieval():
+    store = FakeStore()
+
+    def knowledge(messages, info):
+        return reply(info, selected_tokens=["K1"], coverage="complete", open_questions=[])
+
+    def main(messages, info):
+        assert not info.function_tools
+        return ModelResponse(parts=[TextPart("Answer")])
+
+    agent = PlanningRagAgent(FunctionModel(main), store,
+                             AgentConfig(planning_enabled=False, max_additional_knowledge_calls=0),
+                             knowledge_model=FunctionModel(knowledge))
+    result = asyncio.run(agent.run_turn("auth setup"))
+    assert [t.phase for t in result.knowledge] == ["initial"]
+
+
+def test_required_knowledge_failure_aborts():
+    import pytest
+
+    class BrokenStore:
+        async def search(self, query):
+            raise RuntimeError("unavailable")
+
+    agent = PlanningRagAgent(FunctionModel(lambda *args: None), BrokenStore(), AgentConfig())
+    with pytest.raises(RuntimeError, match="unavailable"):
+        asyncio.run(agent._request_knowledge(PhaseState(TurnState(5), "main"), "auth"))
+
+
+def test_unavailable_optional_knowledge_disables_tools():
+    def model(messages, info):
+        assert not info.function_tools
+        return ModelResponse(parts=[TextPart("Answer")])
+
+    agent = PlanningRagAgent(FunctionModel(model), None, AgentConfig(planning_enabled=False),
+                             knowledge_required=False)
+    result = asyncio.run(agent.run_turn("Question"))
+    assert result.knowledge == []

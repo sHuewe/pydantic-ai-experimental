@@ -7,30 +7,43 @@ import logging
 from pathlib import Path
 
 import httpx
+from pydantic_ai.models.ollama import OllamaModel
 from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.ollama import OllamaProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from agents import PlanningRagAgent, TurnResult
-from config import Config, api_key, load_config
+from config import Config, ModelConfig, api_key, load_config
 from vector_store import ChromaStore, Embedder
+
+
+def build_chat_model(config: ModelConfig, name: str, http: httpx.AsyncClient):
+    """Use Pydantic AI's provider for the corresponding cli-agent model section."""
+    provider_type = OllamaProvider if config.provider == "ollama" else OpenAIProvider
+    model_type = OllamaModel if config.provider == "ollama" else OpenAIChatModel
+    provider = provider_type(base_url=config.chat_base_url,
+                             api_key=api_key(config.api_key_env) or "local-no-key",
+                             http_client=http)
+    return model_type(name, provider=provider,
+                      settings={"timeout": config.timeout, "extra_headers": config.headers})
 
 
 async def run(config: Config, question: str) -> TurnResult:
     model = config.model
-    async with httpx.AsyncClient(timeout=model.timeout_seconds) as chat_http, httpx.AsyncClient() as embedding_http:
-        provider = OpenAIProvider(base_url=model.base_url,
-                                  api_key=api_key(model.api_key_env) or "local-no-key",
-                                  http_client=chat_http)
-
-        def chat(name: str) -> OpenAIChatModel:
-            return OpenAIChatModel(name, provider=provider, settings={"timeout": model.timeout_seconds})
-
+    async with httpx.AsyncClient(timeout=model.timeout) as chat_http, httpx.AsyncClient() as embedding_http:
         vector = config.knowledge.vector
-        store = ChromaStore(vector, Embedder(vector, embedding_http))
+        try:
+            store = ChromaStore(vector, Embedder(vector, embedding_http))
+        except Exception as exc:
+            if vector.required:
+                raise
+            logging.getLogger(__name__).warning("Optional Chroma unavailable (%s)", type(exc).__name__)
+            store = None
         agent = PlanningRagAgent(
-            chat(model.name), store, config.agent,
-            planning_model=chat(model.planning_model or model.name),
-            knowledge_model=chat(model.knowledge_model or model.name),
+            build_chat_model(model, model.model, chat_http), store, config.agent,
+            planning_model=build_chat_model(model, model.planning_model or model.model, chat_http),
+            knowledge_model=build_chat_model(model, model.knowledge_model or model.model, chat_http),
+            knowledge_required=vector.required,
         )
         return await agent.run_turn(question)
 
